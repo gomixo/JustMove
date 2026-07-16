@@ -14,7 +14,7 @@ JustMove 是一个可接入个人 Agent 的健身编排 Skill。它不试图再�
 
 ## 实现方式
 
-JustMove 用 FITT-VP 管理周训练方向，以 WHO、ACSM 和 PAR-Q+ 作为活动量、力量训练与安全筛查的依据，再从静态课程库中匹配当天可执行的内容。每次训练后记录是否完成、实际时长、session RPE 和疼痛变化，下一次据此降量、维持或单步进阶。项目按 `Skill → 反馈闭环 → 静态课程库 → MCP/API → 设备` 的顺序演进。
+JustMove 用 FITT-VP 管理周训练方向，以 WHO、ACSM 和 PAR-Q+ 作为活动量、力量训练与安全筛查的依据，再从静态课程库中匹配当天可执行的内容。Hermes adapter 将生成结果先保存为 pending，只有用户确认后才把完成度、session RPE 和疼痛变化写入历史。项目按 `Skill → 反馈闭环 → 静态课程库 → MCP/API → 设备` 的顺序演进。
 
 ## 项目边界
 
@@ -22,8 +22,8 @@ V0 只面向 18–64 岁、已通过活动准备筛查的健康成人，目标�
 
 ## 当前结构
 
-- `skills/justmove/`：核心 Skill、确定性编排脚本、课程库和数据契约。
+- `skills/justmove/`：核心 Skill、确定性编排器、Hermes adapter、课程库和数据契约。
 - `demo/`：冻结的界面演示，内部计划数据只是 mock。
 - `docs/`：项目设计与研究笔记的本地 junction。
 
-运行 `python skills/justmove/scripts/arrange_workout.py --self-test` 可验证核心场景。详细依据见[证据模型](skills/justmove/references/evidence-model.md)，输入输出见[数据契约](skills/justmove/references/profile-schema.md)。
+运行 `python skills/justmove/scripts/arrange_workout.py --self-test` 和 `python skills/justmove/scripts/hermes_adapter.py --self-test` 可验证核心场景与反馈闭环。详细依据见[证据模型](skills/justmove/references/evidence-model.md)，输入输出见[数据契约](skills/justmove/references/profile-schema.md)。

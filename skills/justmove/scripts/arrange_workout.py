@@ -20,6 +20,21 @@ FEEDBACK_FIELDS = [
     "difficult_movements",
     "pain_during_or_after",
 ]
+LIMITATION_RISKS = {
+    "knee_sensitive": {"deep_knee_flexion", "impact", "knee_dominant"},
+    "shoulder_sensitive": {"overhead", "shoulder_load"},
+    "low_back_sensitive": {"loaded_hip_hinge"},
+    "wrist_sensitive": {"wrist_extension", "wrist_load"},
+    "ankle_sensitive": {"impact", "balance"},
+    "balance_limited": {"balance"},
+}
+PAIN_AREA_LIMITATION = {
+    "knee": "knee_sensitive",
+    "shoulder": "shoulder_sensitive",
+    "low_back": "low_back_sensitive",
+    "wrist": "wrist_sensitive",
+    "ankle": "ankle_sensitive",
+}
 
 
 class InputError(ValueError):
@@ -38,6 +53,13 @@ def require_list(value: Any, field: str) -> list[Any]:
     if not isinstance(value, list):
         raise InputError(field, "must be an array")
     return value
+
+
+def require_string_list(value: Any, field: str) -> list[str]:
+    items = require_list(value, field)
+    if not all(isinstance(item, str) for item in items):
+        raise InputError(field, "must contain only strings")
+    return items
 
 
 def parse_day(value: Any, field: str) -> date:
@@ -71,28 +93,43 @@ def validate(payload: Any) -> dict[str, Any]:
     require_enum(profile.get("goal"), "profile.goal", {"general_fitness", "basic_strength", "general_conditioning"})
     require_enum(profile.get("experience"), "profile.experience", {"inactive", "beginner", "regular"})
     require_enum(profile.get("screening"), "profile.screening", {"cleared", "unknown", "follow_up_required"})
-    require_list(profile.get("limitations", []), "profile.limitations")
+    limitations = require_string_list(profile.get("limitations", []), "profile.limitations")
+    for index, limitation in enumerate(limitations):
+        require_enum(limitation, f"profile.limitations[{index}]", set(LIMITATION_RISKS))
+    if not isinstance(profile.get("limitations_notes", ""), str):
+        raise InputError("profile.limitations_notes", "must be a string")
 
     minutes = today.get("available_minutes")
     if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes < 0:
         raise InputError("today.available_minutes", "must be a non-negative integer")
     require_enum(today.get("location"), "today.location", {"home", "gym", "office", "outdoors", "travel"})
-    require_list(today.get("equipment", []), "today.equipment")
+    require_string_list(today.get("equipment", []), "today.equipment")
     require_enum(today.get("readiness"), "today.readiness", {"very_low", "low", "normal", "good"})
     soreness = today.get("soreness", {})
     pain = today.get("pain", {})
     if not isinstance(soreness, dict) or not isinstance(pain, dict):
         raise InputError("today", "soreness and pain must be objects")
     require_enum(soreness.get("level", "none"), "today.soreness.level", {"none", "mild", "moderate", "high"})
-    require_list(soreness.get("areas", []), "today.soreness.areas")
+    require_string_list(soreness.get("areas", []), "today.soreness.areas")
     require_enum(pain.get("status", "none"), "today.pain.status", {"none", "stable_mild", "new", "sharp", "worsening", "function_limiting"})
-    require_list(pain.get("areas", []), "today.pain.areas")
-    require_list(today.get("warning_symptoms", []), "today.warning_symptoms")
+    pain_areas = require_string_list(pain.get("areas", []), "today.pain.areas")
+    for index, area in enumerate(pain_areas):
+        require_enum(area, f"today.pain.areas[{index}]", set(PAIN_AREA_LIMITATION))
+    require_string_list(today.get("warning_symptoms", []), "today.warning_symptoms")
 
+    seen_plan_ids: set[str] = set()
     for index, session in enumerate(sessions):
         field = f"recent_sessions[{index}]"
         if not isinstance(session, dict):
             raise InputError(field, "must be an object")
+        plan_id = session.get("plan_id")
+        if not isinstance(plan_id, str) or not plan_id:
+            raise InputError(f"{field}.plan_id", "must be a non-empty string")
+        if plan_id in seen_plan_ids:
+            raise InputError(f"{field}.plan_id", "must be unique")
+        seen_plan_ids.add(plan_id)
+        if session.get("feedback_confirmed") is not True:
+            raise InputError(f"{field}.feedback_confirmed", "must be true; pending or inferred sessions are not training history")
         parse_day(session.get("date"), f"{field}.date")
         require_enum(session.get("modality"), f"{field}.modality", {"aerobic", "strength", "mobility", "recovery"})
         duration = session.get("duration_minutes", 0)
@@ -242,12 +279,17 @@ def compatible(course: dict[str, Any], payload: dict[str, Any], modality: str, l
         return False
     if light_only and course["intensity"] not in {"recovery", "light"}:
         return False
-    excluded = set(profile.get("limitations", [])) | set(today.get("pain", {}).get("areas", []))
-    return not (excluded & set(course["muscle_groups"]))
+    limitations = set(profile.get("limitations", []))
+    limitations.update(PAIN_AREA_LIMITATION[area] for area in today.get("pain", {}).get("areas", []))
+    blocked_risks = set().union(*(LIMITATION_RISKS[item] for item in limitations)) if limitations else set()
+    return not (blocked_risks & set(course.get("risk_tags", [])))
 
 
 def select_course(courses: list[dict[str, Any]], payload: dict[str, Any], modality: str, adjustment: str, sessions: list[dict[str, Any]], light_only: bool) -> dict[str, Any] | None:
-    candidates = sorted((c for c in courses if compatible(c, payload, modality, light_only)), key=lambda c: (c["duration_minutes"], c["id"]))
+    candidates = sorted(
+        (c for c in courses if compatible(c, payload, modality, light_only)),
+        key=lambda c: (c["duration_minutes"], len(c["equipment"]), c["id"]),
+    )
     if not candidates:
         return None
 
@@ -367,7 +409,7 @@ def sample_payload() -> dict[str, Any]:
 
 
 def session(day: str, modality: str, minutes: int, ratio: float = 1, rpe: float = 4, target: list[int] | None = None, pain: str = "none") -> dict[str, Any]:
-    return {"date": day, "course_id": f"test-{day}-{modality}", "modality": modality, "duration_minutes": minutes, "intensity": "moderate", "completed_ratio": ratio, "session_rpe": rpe, "target_rpe": target or [3, 5], "muscle_groups": [], "pain_response": pain}
+    return {"plan_id": f"{day}-{modality}", "date": day, "course_id": f"test-{day}-{modality}", "modality": modality, "duration_minutes": minutes, "intensity": "moderate", "completed_ratio": ratio, "session_rpe": rpe, "target_rpe": target or [3, 5], "muscle_groups": [], "pain_response": pain, "feedback_confirmed": True}
 
 
 def self_test() -> None:
@@ -376,10 +418,12 @@ def self_test() -> None:
     courses, by_id = load_catalog()
     for course in courses:
         assert sum(block["minutes"] for block in course["blocks"]) == course["duration_minutes"]
+        assert isinstance(course.get("risk_tags"), list)
         if not course["shorter_only"]:
             shorter = by_id[course["shorter_course_id"]]
             assert shorter["duration_minutes"] < course["duration_minutes"]
             assert set(shorter["equipment"]).issubset(set(course["equipment"]))
+            assert set(shorter["risk_tags"]).issubset(set(course["risk_tags"]))
             if course["modality"] == "strength" and course["sets_per_movement"] == 2:
                 assert shorter["sets_per_movement"] <= 1
 
@@ -419,14 +463,38 @@ def self_test() -> None:
     result = arrange(p); checked.append(result)
     assert result["decision"] in {"recovery", "rest"}
 
+    p = sample_payload(); p["profile"]["goal"] = "basic_strength"; p["today"].update({"available_minutes": 45, "equipment": ["mat", "dumbbells", "foam_roller"]})
+    result = arrange(p); checked.append(result)
+    assert result["session"]["course_id"] == "home-dumbbell-strength-25"
+
+    p = sample_payload(); p["profile"]["limitations"] = ["knee_sensitive"]
+    result = arrange(p); checked.append(result)
+    assert result["session"] is None or "knee_dominant" not in by_id[result["session"]["course_id"]]["risk_tags"]
+
+    p = sample_payload(); p["profile"]["limitations"] = ["膝关节不适"]
+    try:
+        arrange(p)
+    except InputError as exc:
+        assert exc.field == "profile.limitations[0]"
+    else:
+        raise AssertionError("unknown limitations must fail closed")
+
+    p = sample_payload(); unconfirmed = session("2026-07-15", "strength", 20); unconfirmed.pop("feedback_confirmed"); p["recent_sessions"] = [unconfirmed]
+    try:
+        arrange(p)
+    except InputError as exc:
+        assert exc.field == "recent_sessions[0].feedback_confirmed"
+    else:
+        raise AssertionError("unconfirmed sessions must not enter the ledger")
+
     for result in checked:
         if result["session"]:
-            assert result["session"]["duration_minutes"] <= 20
+            assert result["session"]["duration_minutes"] <= 45
             assert result["session"]["intensity"] in {"recovery", "light", "moderate"}
             assert result["shorter_option"]["duration_minutes"] < result["session"]["duration_minutes"]
             assert set(result["shorter_option"]["equipment"]).issubset(set(result["session"]["equipment"]))
     assert arrange(sample_payload()) == arrange(sample_payload())
-    print("10 scenario checks passed")
+    print("14 scenario checks passed")
 
 
 def main() -> int:
