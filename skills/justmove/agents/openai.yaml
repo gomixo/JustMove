@@ -1,0 +1,4 @@
+interface:
+  display_name: "JustMove 健身编排"
+  short_description: "根据个人档案和当天状态生成科学、低阻力的训练或休息安排"
+  default_prompt: "使用 $justmove 根据我的档案和今天状态安排最容易完成的训练。"

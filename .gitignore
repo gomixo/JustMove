@@ -1,0 +1,20 @@
+# Publish only the Skill and repository metadata.
+/*
+!/.gitignore
+!/README.md
+!/skills/
+
+# Local-only prototype and linked notes.
+/demo/
+/docs/
+
+# Python and editor artifacts that may appear inside the Skill.
+**/__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
