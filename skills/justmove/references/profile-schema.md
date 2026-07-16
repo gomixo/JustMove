@@ -1,21 +1,36 @@
 # 输入输出契约
 
-脚本使用 Python 3.10+ 标准库，从 stdin 接收一个 JSON 对象，向 stdout 输出一个 JSON 对象，不读写用户数据。日期使用 `YYYY-MM-DD`，session RPE 使用 0–10。
+所有脚本使用 Python 3.10+ 标准库和 UTF-8 JSON。核心编排器无状态；Hermes adapter 把私人状态保存在 `~/.hermes/data/justmove/`。
 
-## 输入
+## 核心编排输入
 
 ```json
 {
-  "as_of_date": "2026-07-16",
-  "profile": {"age": 34, "population": "healthy_adult", "goal": "general_fitness", "experience": "beginner", "screening": "cleared", "limitations": []},
-  "today": {"available_minutes": 20, "location": "home", "equipment": ["mat"], "readiness": "normal", "soreness": {"level": "mild", "areas": ["legs"]}, "pain": {"status": "none", "areas": []}, "warning_symptoms": []},
+  "as_of_date": "2026-07-17",
+  "profile": {
+    "age": 38,
+    "population": "healthy_adult",
+    "goal": "basic_strength",
+    "experience": "regular",
+    "screening": "cleared",
+    "limitations": [],
+    "limitations_notes": ""
+  },
+  "today": {
+    "available_minutes": 30,
+    "location": "home",
+    "equipment": ["mat", "dumbbells", "foam_roller"],
+    "readiness": "normal",
+    "soreness": {"level": "mild", "areas": ["legs"]},
+    "pain": {"status": "none", "areas": []},
+    "warning_symptoms": []
+  },
   "recent_sessions": []
 }
 ```
 
-枚举：
+主要枚举：
 
-- `population`: `healthy_adult`
 - `goal`: `general_fitness | basic_strength | general_conditioning`
 - `experience`: `inactive | beginner | regular`
 - `screening`: `cleared | unknown | follow_up_required`
@@ -23,18 +38,38 @@
 - `readiness`: `very_low | low | normal | good`
 - `soreness.level`: `none | mild | moderate | high`
 - `pain.status`: `none | stable_mild | new | sharp | worsening | function_limiting`
+- `pain.areas`: `knee | shoulder | low_back | wrist | ankle`
+- `limitations`: `knee_sensitive | shoulder_sensitive | low_back_sensitive | wrist_sensitive | ankle_sensitive | balance_limited`
 
-每条 `recent_sessions` 可包含：`date`、`course_id`、`modality`、`duration_minutes`、`intensity`、`completed_ratio`、`session_rpe`、`target_rpe`、`muscle_groups` 和 `pain_response`。`pain_response` 为 `none | unchanged | improved | worsened | new`。
+把人类描述保存在 `limitations_notes`，由 Agent 确认后转换为受控枚举。未知限制值必须报错，不得静默忽略。
 
-## 输出
+`recent_sessions` 只允许用户已确认的结果。每条记录包含 `plan_id`、`date`、`course_id`、`modality`、计划时长、`completed_ratio`、session/target RPE、肌群、`pain_response` 和 `feedback_confirmed: true`。
+
+## Hermes 当天状态
+
+`python scripts/hermes_adapter.py arrange` 从 stdin 接收 `today` 对象。`available_minutes`、`location`、`equipment` 可取 `profile.json` 的默认值；readiness、酸痛、疼痛和警示症状必须显式提供。输出沿用核心编排结果，并增加日期形式的 `plan_id`。
+
+## Hermes 训练反馈
+
+```json
+{
+  "plan_id": "2026-07-17",
+  "completed": true,
+  "actual_duration_minutes": 25,
+  "session_rpe": 5,
+  "difficult_movements": [],
+  "pain_response": "none"
+}
+```
+
+adapter 按实际时长计算 `completed_ratio`，以 `plan_id` 覆盖重复反馈。只有明确反馈才写 `recent_sessions.json`；未回复的 pending 不进入滚动七天账本。
+
+## 核心编排输出
 
 - `decision`: `train | recovery | rest | defer`
-- `weekly_context`: 滚动七天中等强度等价分钟、力量训练天数、目标和主要缺口
-- `session`: FITT-VP 剂量、课程与训练区块；`rest/defer` 时为 `null`
-- `shorter_option`: 时长严格更短、器械要求不增加的版本；`rest/defer` 时可为 `null`
-- `reasons`: 本次推荐原因
-- `evidence`: 所用权威依据标签
-- `heuristics_applied`: 产品启发式及其效果
-- `feedback_request.fields`: 下次编排前应收集的反馈字段
+- `weekly_context`: 滚动七天账本、目标和主要缺口
+- `session` 与 `shorter_option`: FITT-VP 训练及严格更短方案；`rest/defer` 时为空
+- `reasons`、`evidence`、`heuristics_applied`
+- `feedback_request.fields`: 训练后应收集的字段
 
-`defer` 不包含训练课程。输入无效时输出 `{"error":{"code","field","message"}}` 并以状态码 2 退出；同一合法输入始终产生同一输出。
+输入或状态文件无效时输出 `error` 对象并以状态码 2 退出；写入使用同目录临时文件加原子替换。
