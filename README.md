@@ -18,7 +18,7 @@ JustMove 用 FITT-VP 管理周训练方向，以 WHO、ACSM 和 PAR-Q+ 作为活
 
 ## 项目边界
 
-V0 只面向 18–64 岁、已通过活动准备筛查的健康成人，目标是通用体能、基础力量和持续完成率。它不提供医疗诊断、伤病康复或特殊人群运动处方；当前接入的是只读 OPPO 课程快照和项目内置课程，尚未接入健康设备或实时课程 API。`demo/` 仅展示交互，所有编排规则以 Skill 为准。
+V0 只面向 18–64 岁、已通过活动准备筛查的健康成人，目标是通用体能、基础力量和持续完成率。它不提供医疗诊断、伤病康复或特殊人群运动处方；当前接入的是只读 OPPO 课程快照和项目内置课程，尚未接入健康设备或实时课程 API。
 
 ## 课程数据
 
@@ -30,7 +30,5 @@ V0 只面向 18–64 岁、已通过活动准备筛查的健康成人，目标�
 ## 当前结构
 
 - `skills/justmove/`：核心 Skill、确定性剂量编排器、统一课程目录、来源适配器、Hermes adapter 和数据契约。
-- `demo/`：冻结的界面演示，内部计划数据只是 mock。
-- `docs/`：项目设计与研究笔记的本地 junction。
 
 运行 `python skills/justmove/scripts/course_catalog.py --self-test`、`python skills/justmove/scripts/arrange_workout.py --self-test` 和 `python skills/justmove/scripts/hermes_adapter.py --self-test` 可验证目录、核心场景与反馈闭环。详细依据见[证据模型](skills/justmove/references/evidence-model.md)，输入输出见[数据契约](skills/justmove/references/profile-schema.md)，目录接口见[课程目录契约](skills/justmove/references/catalog-schema.md)。

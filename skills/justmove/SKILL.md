@@ -32,7 +32,7 @@ description: 基于用户档案、已确认训练历史、当天状态和多来�
 
 ## 直接调用
 
-不使用 Hermes 状态层时，将完整契约 JSON 传给 `python scripts/arrange_workout.py --prepare` 获取剂量处方。旧的无参数调用仍使用本地课程库直接编排，作为兼容和兜底路径。
+`scripts/arrange_workout.py` 始终从 stdin 接收完整契约 JSON：使用 `--prepare` 时只获取剂量处方，不带 `--prepare` 时使用本地课程库直接编排。需要基于 Hermes 用户档案和历史直接编排时，将当天状态 JSON 通过 stdin 传给 `python scripts/hermes_adapter.py arrange`。
 
 ## Hermes Cron
 
