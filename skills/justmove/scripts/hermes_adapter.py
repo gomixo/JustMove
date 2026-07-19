@@ -343,16 +343,23 @@ def record_feedback(skill_dir: Path, data_dir: Path, feedback: Any) -> dict[str,
             if item["kind"] == "course":
                 ref = require_content_ref(item.get("content_ref"), f"activities[{index}].content_ref")
                 catalog_item = invoke_catalog(skill_dir, "get", {"refs": [ref]})["items"][0]
-                if item.get("modality") != catalog_item.get("standard_fields", {}).get("modality") or not isinstance(item.get("actual_duration_minutes"), (int, float)) or item["actual_duration_minutes"] < 0:
+                catalog_modality = catalog_item.get("standard_fields", {}).get("modality")
+                if ref["source"] == "oppo_health" and catalog_modality == "unknown" and item.get("modality") in {"aerobic", "strength", "mobility", "recovery"}:
+                    item["modality_source"] = "user_reported"
+                elif item.get("modality") != catalog_modality:
+                    raise AdapterError("invalid_input", f"activities[{index}] needs verified modality")
+                else:
+                    item["modality_source"] = "catalog"
+                if not isinstance(item.get("actual_duration_minutes"), (int, float)) or isinstance(item["actual_duration_minutes"], bool) or item["actual_duration_minutes"] < 0:
                     raise AdapterError("invalid_input", f"activities[{index}] needs verified modality and non-negative actual_duration_minutes")
-                normalized.append({**item, "content_ref": ref, "muscle_groups": catalog_item.get("standard_fields", {}).get("muscle_groups", [])})
+                item.update(content_ref=ref, muscle_groups=catalog_item.get("standard_fields", {}).get("muscle_groups", []))
             else:
                 if not isinstance(item.get("name"), str) or not item["name"].strip() or item.get("modality") not in {"aerobic", "strength", "mobility", "recovery"}:
                     raise AdapterError("invalid_input", f"activities[{index}] exercise needs name and modality")
-                for field in ("reps", "load_kg", "duration_minutes"):
-                    if field in item and (not isinstance(item[field], (int, float)) or isinstance(item[field], bool) or item[field] < 0):
-                        raise AdapterError("invalid_input", f"activities[{index}].{field} must be non-negative")
-                normalized.append(item)
+            for field in ("reps", "load_kg", "duration_minutes"):
+                if field in item and (not isinstance(item[field], (int, float)) or isinstance(item[field], bool) or item[field] < 0):
+                    raise AdapterError("invalid_input", f"activities[{index}].{field} must be non-negative")
+            normalized.append(item)
         actual = sum(float(item.get("actual_duration_minutes", item.get("duration_minutes", 0))) for item in normalized)
     else:
         normalized = None
@@ -375,7 +382,7 @@ def record_feedback(skill_dir: Path, data_dir: Path, feedback: Any) -> dict[str,
         "title": actual_item.get("title") if actual_item else planned.get("title"),
         "planned_content_ref": planned_ref,
         "actual_content_ref": actual_ref,
-        "modality": modality if normalized is None else ("strength" if any(item.get("modality") == "strength" for item in normalized) else modality),
+        "modality": modality if normalized is None else ("strength" if any(item["modality"] == "strength" for item in normalized) else normalized[0]["modality"]),
         "duration_minutes": planned_minutes,
         "total_duration_minutes": actual if normalized is not None else planned_minutes * ratio,
         "intensity": planned["intensity"],
@@ -500,6 +507,16 @@ def self_test(skill_dir: Path) -> None:
         })
         multi = read_json(multi_data / "recent_sessions.json")[0]
         assert len(multi["activities"]) == 2 and multi["total_duration_minutes"] == 12 and multi["activities"][1]["reps"] == 25
+
+        oppo = invoke_catalog(skill_dir, "search", {
+            "query": "哑铃背部训练初级", "sources": ["oppo_health"], "limit_per_source": 1,
+        })["results_by_source"]["oppo_health"]["results"][0]
+        record_feedback(skill_dir, multi_data, {
+            "completed": True, "actual_duration_minutes": 16, "session_rpe": 4, "difficult_movements": [], "pain_response": "none",
+            "activities": [{"kind": "course", "content_ref": oppo["ref"], "modality": "strength", "actual_duration_minutes": 16, "load_kg": 6}],
+        })
+        oppo_activity = read_json(multi_data / "recent_sessions.json")[0]["activities"][0]
+        assert oppo_activity["modality_source"] == "user_reported" and oppo_activity["load_kg"] == 6
 
         broken = data / "profile.json"
         original = "{broken"

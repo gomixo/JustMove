@@ -27,8 +27,9 @@ description: 基于用户档案、已确认训练历史、当天状态和多来�
 
 1. 收集是否完成、实际时长、session RPE、困难动作和疼痛变化。
 2. 若实际练了另一门课，先通过目录搜索解析并确认唯一引用，在反馈中传 `actual_content_ref`；多个同名结果必须询问用户。
-3. 将反馈 JSON 通过 stdin 传给 `python scripts/hermes_adapter.py feedback`。
-4. 只有 adapter 返回 `recorded` 后，才把该计划视为训练历史。未回复只表示未知，不得写入 `completed_ratio: 0`。
+3. 同一天完成多门课程或额外动作时传 `activities`；OPPO 课程目录的 modality 为 `unknown` 时，只能采用用户明确报告的实际 modality，并保留 `modality_source: user_reported`。
+4. 将反馈 JSON 通过 stdin 传给 `python scripts/hermes_adapter.py feedback`。
+5. 只有 adapter 返回 `recorded` 后，才把该计划视为训练历史。未回复只表示未知，不得写入 `completed_ratio: 0`。
 
 ## 直接调用
 
