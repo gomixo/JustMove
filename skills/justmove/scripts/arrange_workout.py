@@ -320,6 +320,61 @@ def course_view(course: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def prepare(raw: dict[str, Any]) -> dict[str, Any]:
+    """Return a safe dose prescription without selecting a catalog item."""
+    payload = validate(raw)
+    context, sessions = rolling_week(payload)
+    profile = payload["profile"]
+    today = payload["today"]
+    if profile["screening"] == "follow_up_required":
+        return defer_result(context, ["活动准备筛查提示需要进一步评估；完成筛查或咨询合格专业人士后再编排训练。"], ["PARQ_PLUS_2025"])
+    if today["warning_symptoms"]:
+        return defer_result(context, ["存在警示症状，V0 不生成训练课程；请寻求适当的专业意见。"], ["PARQ_PLUS_2025"])
+    if today["pain"]["status"] in {"new", "sharp", "worsening", "function_limiting"}:
+        return defer_result(context, ["疼痛为新发、尖锐、加重或影响功能，V0 不作诊断也不生成训练课程。"], ["PARQ_PLUS_2025"])
+    if today["available_minutes"] < 5:
+        return {
+            "decision": "rest", "weekly_context": context, "prescription": None,
+            "reasons": ["今天不足 5 分钟，先休息并在下次重新计算滚动七天缺口。"],
+            "evidence": ["WHO_2020_ADULT_ACTIVITY"], "heuristics_applied": [],
+            "feedback_request": {"required": False, "fields": []},
+        }
+
+    unknown_screening = profile["screening"] == "unknown"
+    if unknown_screening:
+        modality = "recovery"
+        reasons = ["筛查状态未知，只安排轻量活动；请先完成 PAR-Q+。"]
+        modality_heuristics: list[dict[str, str]] = []
+    else:
+        modality, reasons, modality_heuristics = choose_modality(payload, context, sessions)
+    adjustment, feedback_heuristics = feedback_state(sessions)
+    if modality == "recovery":
+        adjustment = "hold"
+    light_only = unknown_screening or today["readiness"] in {"very_low", "low"}
+    heuristics = modality_heuristics + (feedback_heuristics if adjustment != "hold" else [])
+    if profile["experience"] == "inactive":
+        heuristics.append({"id": "INACTIVE_BASELINE_PLUS_ONE", "effect": "targets one feasible session above the current seven-day baseline", "calibration": "product_heuristic"})
+    return {
+        "decision": "recovery" if modality == "recovery" else "train",
+        "weekly_context": context,
+        "prescription": {
+            "modality": modality,
+            "max_duration_minutes": today["available_minutes"],
+            "light_only": light_only,
+            "adjustment": adjustment,
+            "location": today["location"],
+            "equipment": today["equipment"],
+            "experience": profile["experience"],
+            "limitations": profile.get("limitations", []),
+            "pain_areas": today["pain"].get("areas", []),
+        },
+        "reasons": reasons,
+        "evidence": ["WHO_2020_ADULT_ACTIVITY", "ACSM_FITTVP"] + (["PARQ_PLUS_2025"] if unknown_screening else []),
+        "heuristics_applied": heuristics,
+        "feedback_request": {"required": False, "fields": []},
+    }
+
+
 def arrange(raw: dict[str, Any]) -> dict[str, Any]:
     payload = validate(raw)
     courses, by_id = load_catalog()
@@ -494,19 +549,24 @@ def self_test() -> None:
             assert result["shorter_option"]["duration_minutes"] < result["session"]["duration_minutes"]
             assert set(result["shorter_option"]["equipment"]).issubset(set(result["session"]["equipment"]))
     assert arrange(sample_payload()) == arrange(sample_payload())
-    print("14 scenario checks passed")
+    prepared = prepare(sample_payload())
+    assert prepared["decision"] == "train" and prepared["prescription"]["modality"] == "strength"
+    p = sample_payload(); p["today"]["pain"] = {"status": "sharp", "areas": ["knee"]}
+    assert prepare(p)["decision"] == "defer"
+    print("16 scenario checks passed")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--prepare", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
     try:
         raw = json.load(sys.stdin)
-        output = arrange(raw)
+        output = prepare(raw) if args.prepare else arrange(raw)
     except (json.JSONDecodeError, InputError) as exc:
         field = getattr(exc, "field", "$")
         output = {"error": {"code": "invalid_input", "field": field, "message": str(exc)}}
