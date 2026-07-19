@@ -62,6 +62,8 @@ class OppoHealthSource:
                 "preparation": course.get("preparation", []),
                 "source_locator": course.get("source_locator"),
             },
+            # ponytail: unknown metadata stays unselectable until an explicit verified mapping exists.
+            "standard_fields": {"modality": "unknown", "muscle_groups": [], "equipment": []},
         }
 
     def search(self, request: dict[str, Any], filters: Any, limit: int) -> tuple[int, list[dict[str, Any]]]:

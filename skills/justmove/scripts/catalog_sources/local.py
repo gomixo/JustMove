@@ -43,6 +43,7 @@ class LocalSource:
             "tags": list(dict.fromkeys([course.get("modality", ""), *course.get("muscle_groups", [])])),
             "parent_ref": None, "position": None,
             "source_fields": {"modality": course.get("modality"), "equipment": course.get("equipment", []), "locations": course.get("locations", [])},
+            "standard_fields": {"modality": course.get("modality"), "muscle_groups": course.get("muscle_groups", []), "equipment": course.get("equipment", [])},
         }
 
     def search(self, request: dict[str, Any], filters: Any, limit: int) -> tuple[int, list[dict[str, Any]]]:

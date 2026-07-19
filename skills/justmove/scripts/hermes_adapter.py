@@ -113,6 +113,9 @@ def validate_today(today: Any, defaults: dict[str, Any]) -> dict[str, Any]:
     for key in ("available_minutes", "location", "equipment", "readiness", "soreness", "pain", "warning_symptoms"):
         if key not in merged:
             raise AdapterError("invalid_input", f"today.{key} is required; readiness and symptoms are never assumed")
+    for path, parent, key in (("today.soreness.level", merged["soreness"], "level"), ("today.soreness.areas", merged["soreness"], "areas"), ("today.pain.status", merged["pain"], "status"), ("today.pain.areas", merged["pain"], "areas")):
+        if not isinstance(parent, dict) or key not in parent:
+            raise AdapterError("invalid_input", f"{path} is required; status is never inferred")
     return merged
 
 
@@ -191,14 +194,18 @@ def prepare_plan(skill_dir: Path, data_dir: Path, today_input: Any, today: date)
     result["plan_id"] = today.isoformat()
     if isinstance(old_pending, dict) and old_pending.get("plan_id") != result["plan_id"] and old_pending.get("feedback_status") != "confirmed":
         result["previous_pending_unknown"] = old_pending.get("plan_id")
+    if not result.get("prescription"):
+        return result
+    prior_revision = int(old_pending.get("revision", 0)) if isinstance(old_pending, dict) and old_pending.get("plan_id") == result["plan_id"] else 0
+    prior_revisions = old_pending.get("revisions", []) if isinstance(old_pending, dict) and old_pending.get("plan_id") == result["plan_id"] else []
     atomic_write(data_dir / "pending_plan.json", {
         "plan_id": result["plan_id"],
         "feedback_status": "draft" if result.get("prescription") else "not_required",
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "today": today_state,
         "result": result,
-        "revision": 0,
-        "revisions": [],
+        "revision": prior_revision,
+        "revisions": prior_revisions,
     })
     return result
 
@@ -219,8 +226,8 @@ def selection_view(item: dict[str, Any], modality: str, target_rpe: list[Any]) -
         "duration_minutes": item.get("duration_minutes"),
         "intensity": item.get("difficulty") or "unknown",
         "target_session_rpe": target_rpe,
-        "muscle_groups": native.get("muscle_groups", []),
-        "equipment": source_fields.get("equipment", source_fields.get("preparation", [])),
+        "muscle_groups": item.get("standard_fields", {}).get("muscle_groups", native.get("muscle_groups", [])),
+        "equipment": item.get("standard_fields", {}).get("equipment", source_fields.get("equipment", source_fields.get("preparation", []))),
         "source_locator": source_fields.get("source_locator"),
         "fitt_vp": {
             "frequency": "由滚动七天账本决定", "intensity": {"level": item.get("difficulty"), "session_rpe": target_rpe},
@@ -262,6 +269,15 @@ def select_content(skill_dir: Path, data_dir: Path, selection: Any) -> dict[str,
             raise AdapterError("invalid_input", "selected content must have a positive duration")
         if duration > pending.get("today", {}).get("available_minutes", 0):
             raise AdapterError("invalid_input", "selected content exceeds today's available time")
+        fields = item.get("standard_fields", {})
+        if fields.get("modality") != modality:
+            raise AdapterError("invalid_input", "selected content modality does not match its verified catalog metadata")
+        if set(fields.get("muscle_groups", [])) & set(prescription.get("excluded_muscle_groups", [])) or (prescription.get("excluded_muscle_groups") and "full_body" in fields.get("muscle_groups", [])):
+            raise AdapterError("invalid_input", "selected content loads an excluded muscle group")
+        if not set(fields.get("equipment", [])).issubset(set(pending.get("today", {}).get("equipment", []))):
+            raise AdapterError("invalid_input", "selected content requires unavailable equipment")
+        if target_rpe[1] > prescription.get("target_rpe_max", 10):
+            raise AdapterError("invalid_input", "target_session_rpe exceeds the prepared safety limit")
     session = selection_view(items[0], modality, target_rpe)
     shorter = selection_view(items[1], modality, target_rpe) if len(items) == 2 else None
     if shorter and shorter["duration_minutes"] >= session["duration_minutes"]:
@@ -315,6 +331,31 @@ def record_feedback(skill_dir: Path, data_dir: Path, feedback: Any) -> dict[str,
     if pain not in {"none", "unchanged", "improved", "worsened", "new"}:
         raise AdapterError("invalid_input", "pain_response is invalid")
 
+    activities = feedback.get("activities")
+    if activities is not None:
+        if not isinstance(activities, list) or not activities:
+            raise AdapterError("invalid_input", "activities must be a non-empty array")
+        normalized = []
+        for index, activity in enumerate(activities):
+            if not isinstance(activity, dict) or activity.get("kind") not in {"course", "exercise"}:
+                raise AdapterError("invalid_input", f"activities[{index}] requires kind course or exercise")
+            item = dict(activity)
+            if item["kind"] == "course":
+                ref = require_content_ref(item.get("content_ref"), f"activities[{index}].content_ref")
+                catalog_item = invoke_catalog(skill_dir, "get", {"refs": [ref]})["items"][0]
+                if item.get("modality") != catalog_item.get("standard_fields", {}).get("modality") or not isinstance(item.get("actual_duration_minutes"), (int, float)) or item["actual_duration_minutes"] < 0:
+                    raise AdapterError("invalid_input", f"activities[{index}] needs verified modality and non-negative actual_duration_minutes")
+                normalized.append({**item, "content_ref": ref, "muscle_groups": catalog_item.get("standard_fields", {}).get("muscle_groups", [])})
+            else:
+                if not isinstance(item.get("name"), str) or not item["name"].strip() or item.get("modality") not in {"aerobic", "strength", "mobility", "recovery"}:
+                    raise AdapterError("invalid_input", f"activities[{index}] exercise needs name and modality")
+                for field in ("reps", "load_kg", "duration_minutes"):
+                    if field in item and (not isinstance(item[field], (int, float)) or isinstance(item[field], bool) or item[field] < 0):
+                        raise AdapterError("invalid_input", f"activities[{index}].{field} must be non-negative")
+                normalized.append(item)
+        actual = sum(float(item.get("actual_duration_minutes", item.get("duration_minutes", 0))) for item in normalized)
+    else:
+        normalized = None
     planned_ref = planned.get("content_ref")
     actual_ref = feedback.get("actual_content_ref") or planned_ref
     actual_item = None
@@ -334,18 +375,21 @@ def record_feedback(skill_dir: Path, data_dir: Path, feedback: Any) -> dict[str,
         "title": actual_item.get("title") if actual_item else planned.get("title"),
         "planned_content_ref": planned_ref,
         "actual_content_ref": actual_ref,
-        "modality": modality,
+        "modality": modality if normalized is None else ("strength" if any(item.get("modality") == "strength" for item in normalized) else modality),
         "duration_minutes": planned_minutes,
+        "total_duration_minutes": actual if normalized is not None else planned_minutes * ratio,
         "intensity": planned["intensity"],
         "completed_ratio": ratio,
         "session_rpe": float(rpe),
         "target_rpe": planned["target_session_rpe"],
-        "muscle_groups": planned["muscle_groups"],
+        "muscle_groups": list(dict.fromkeys(group for item in normalized or [planned] for group in item.get("muscle_groups", []))),
         "pain_response": pain,
         "difficult_movements": difficult,
         "revision_count": int(pending.get("revision", 0)),
         "feedback_confirmed": True,
     }
+    if normalized is not None:
+        record["activities"] = normalized
     history_path = data_dir / "recent_sessions.json"
     history = read_json(history_path, required=True)
     if not isinstance(history, list):
@@ -441,6 +485,21 @@ def self_test(skill_dir: Path) -> None:
         recorded = read_json(draft_data / "recent_sessions.json")[0]
         assert confirmed["completed_ratio"] == 1 and recorded["revision_count"] == 2
         assert recorded["planned_content_ref"] == hits[1]["ref"] and recorded["actual_content_ref"] == hits[0]["ref"]
+
+        multi_data = root / "multi"
+        atomic_write(multi_data / "profile.json", read_json(data / "profile.json"))
+        atomic_write(multi_data / "recent_sessions.json", [])
+        prepare_plan(skill_dir, multi_data, today, day)
+        select_content(skill_dir, multi_data, {"content_ref": hits[0]["ref"], "modality": "strength", "target_session_rpe": [3, 6], "reason": "verified course"})
+        record_feedback(skill_dir, multi_data, {
+            "completed": True, "actual_duration_minutes": hits[0]["duration_minutes"], "session_rpe": 4, "difficult_movements": [], "pain_response": "none",
+            "activities": [
+                {"kind": "course", "content_ref": hits[0]["ref"], "modality": "strength", "actual_duration_minutes": 12, "load_kg": 6},
+                {"kind": "exercise", "name": "俯卧撑", "modality": "strength", "reps": 25},
+            ],
+        })
+        multi = read_json(multi_data / "recent_sessions.json")[0]
+        assert len(multi["activities"]) == 2 and multi["total_duration_minutes"] == 12 and multi["activities"][1]["reps"] == 25
 
         broken = data / "profile.json"
         original = "{broken"
