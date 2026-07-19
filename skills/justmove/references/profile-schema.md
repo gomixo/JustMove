@@ -43,11 +43,25 @@
 
 把人类描述保存在 `limitations_notes`，由 Agent 确认后转换为受控枚举。未知限制值必须报错，不得静默忽略。
 
-`recent_sessions` 只允许用户已确认的结果。每条记录包含 `plan_id`、`date`、`course_id`、`modality`、计划时长、`completed_ratio`、session/target RPE、肌群、`pain_response` 和 `feedback_confirmed: true`。
+`recent_sessions` 只允许用户已确认的结果。新记录包含 `planned_content_ref`、`actual_content_ref`、`revision_count`，并保留 `course_id`、`modality`、时长、`completed_ratio`、session/target RPE、肌群、`pain_response` 和 `feedback_confirmed: true` 以兼容滚动账本。旧记录缺少通用引用时继续按本地旧格式读取。
 
-## Hermes 当天状态
+## Hermes 准备与选课
 
-`python scripts/hermes_adapter.py arrange` 从 stdin 接收 `today` 对象。`available_minutes`、`location`、`equipment` 可取 `profile.json` 的默认值；readiness、酸痛、疼痛和警示症状必须显式提供。输出沿用核心编排结果，并增加日期形式的 `plan_id`。
+`python scripts/hermes_adapter.py prepare` 从 stdin 接收 `today` 对象。`available_minutes`、`location`、`equipment` 可取 `profile.json` 的默认值；readiness、酸痛、疼痛和警示症状必须显式提供。输出安全决定、滚动七天上下文和 `prescription`，并把当天 pending 状态保存为 `draft`；此时尚未选课。
+
+Agent 通过课程目录检查候选后调用 `select`：
+
+```json
+{
+  "content_ref": {"source":"oppo_health","snapshot_id":"...","item_type":"session","item_id":"oppo-health:..."},
+  "shorter_content_ref": null,
+  "modality": "strength",
+  "target_session_rpe": [3, 6],
+  "reason": "符合当天力量方向、时间和器械条件"
+}
+```
+
+`modality` 必须与 prepared prescription 一致；内容必须存在、可执行、时长不超过当天可用时间。重复调用 `select` 会增加 revision，并在 pending 中保留简短修订轨迹。`python scripts/hermes_adapter.py arrange` 保留为旧的本地课程直接编排路径。
 
 ## Hermes 训练反馈
 
@@ -58,17 +72,20 @@
   "actual_duration_minutes": 25,
   "session_rpe": 5,
   "difficult_movements": [],
-  "pain_response": "none"
+  "pain_response": "none",
+  "actual_content_ref": null,
+  "actual_modality": "strength"
 }
 ```
 
-adapter 按实际时长计算 `completed_ratio`，以 `plan_id` 覆盖重复反馈。只有明确反馈才写 `recent_sessions.json`；未回复的 pending 不进入滚动七天账本。
+`actual_content_ref` 省略或为 null 时使用计划课程；练了其他课程时必须传已通过目录确认的引用。adapter 按实际课程时长计算 `completed_ratio`，以 `plan_id` 覆盖重复反馈。只有明确反馈才写 `recent_sessions.json`；未回复的 pending 不进入滚动七天账本。
 
 ## 核心编排输出
 
 - `decision`: `train | recovery | rest | defer`
 - `weekly_context`: 滚动七天账本、目标和主要缺口
-- `session` 与 `shorter_option`: FITT-VP 训练及严格更短方案；`rest/defer` 时为空
+- `prescription`: `prepare` 输出的训练方向、时间、器械、状态和调整约束
+- `session` 与 `shorter_option`: `select` 后的通用内容引用与 FITT-VP 训练；`rest/defer` 时为空
 - `reasons`、`evidence`、`heuristics_applied`
 - `feedback_request.fields`: 训练后应收集的字段
 

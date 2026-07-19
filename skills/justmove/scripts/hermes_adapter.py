@@ -116,13 +116,13 @@ def validate_today(today: Any, defaults: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def invoke_arranger(skill_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
+def invoke_arranger(skill_dir: Path, payload: dict[str, Any], *, prepare: bool = False) -> dict[str, Any]:
     script = skill_dir / "scripts" / "arrange_workout.py"
     if not script.is_file():
         raise AdapterError("missing_skill", f"arranger not found: {script}")
     try:
         process = subprocess.run(
-            [sys.executable, str(script)],
+            [sys.executable, str(script), *(["--prepare"] if prepare else [])],
             input=json.dumps(payload, ensure_ascii=False),
             text=True,
             encoding="utf-8",
@@ -139,6 +139,22 @@ def invoke_arranger(skill_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
         raise AdapterError("arranger_failed", f"arranger returned invalid JSON: {process.stderr.strip()}") from exc
     if process.returncode or "error" in output:
         raise AdapterError("arranger_failed", json.dumps(output.get("error", output), ensure_ascii=False))
+    return output
+
+
+def invoke_catalog(skill_dir: Path, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+    script = skill_dir / "scripts" / "course_catalog.py"
+    try:
+        process = subprocess.run(
+            [sys.executable, str(script), command], input=json.dumps(payload, ensure_ascii=False),
+            text=True, encoding="utf-8", capture_output=True, timeout=30, check=False,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        )
+        output = json.loads(process.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        raise AdapterError("catalog_failed", f"catalog request failed: {exc}") from exc
+    if process.returncode or "error" in output:
+        raise AdapterError("catalog_failed", json.dumps(output.get("error", output), ensure_ascii=False))
     return output
 
 
@@ -165,7 +181,109 @@ def arrange(skill_dir: Path, data_dir: Path, today_input: Any, today: date) -> d
     return result
 
 
-def record_feedback(data_dir: Path, feedback: Any) -> dict[str, Any]:
+def prepare_plan(skill_dir: Path, data_dir: Path, today_input: Any, today: date) -> dict[str, Any]:
+    profile, history = load_state(skill_dir, data_dir)
+    today_state = validate_today(today_input, profile.get("defaults", {}))
+    old_pending = read_json(data_dir / "pending_plan.json")
+    result = invoke_arranger(skill_dir, {
+        "as_of_date": today.isoformat(), "profile": profile["profile"], "today": today_state, "recent_sessions": history,
+    }, prepare=True)
+    result["plan_id"] = today.isoformat()
+    if isinstance(old_pending, dict) and old_pending.get("plan_id") != result["plan_id"] and old_pending.get("feedback_status") != "confirmed":
+        result["previous_pending_unknown"] = old_pending.get("plan_id")
+    atomic_write(data_dir / "pending_plan.json", {
+        "plan_id": result["plan_id"],
+        "feedback_status": "draft" if result.get("prescription") else "not_required",
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "today": today_state,
+        "result": result,
+        "revision": 0,
+        "revisions": [],
+    })
+    return result
+
+
+def require_content_ref(value: Any, field: str = "content_ref") -> dict[str, str]:
+    if not isinstance(value, dict) or not all(isinstance(value.get(key), str) and value[key] for key in ("source", "snapshot_id", "item_type", "item_id")):
+        raise AdapterError("invalid_input", f"{field} requires source, snapshot_id, item_type and item_id")
+    return value
+
+
+def selection_view(item: dict[str, Any], modality: str, target_rpe: list[Any]) -> dict[str, Any]:
+    native = item.get("native", {})
+    source_fields = item.get("source_fields", {})
+    return {
+        "content_ref": item["ref"],
+        "course_id": item["ref"]["item_id"],
+        "title": item["title"],
+        "duration_minutes": item.get("duration_minutes"),
+        "intensity": item.get("difficulty") or "unknown",
+        "target_session_rpe": target_rpe,
+        "muscle_groups": native.get("muscle_groups", []),
+        "equipment": source_fields.get("equipment", source_fields.get("preparation", [])),
+        "source_locator": source_fields.get("source_locator"),
+        "fitt_vp": {
+            "frequency": "由滚动七天账本决定", "intensity": {"level": item.get("difficulty"), "session_rpe": target_rpe},
+            "time_minutes": item.get("duration_minutes"), "type": modality,
+            "volume": "本次课程时长", "progression": "由确认反馈决定",
+        },
+    }
+
+
+def select_content(skill_dir: Path, data_dir: Path, selection: Any) -> dict[str, Any]:
+    if not isinstance(selection, dict):
+        raise AdapterError("invalid_input", "selection must be an object")
+    pending_path = data_dir / "pending_plan.json"
+    pending = read_json(pending_path, required=True)
+    if not isinstance(pending, dict) or pending.get("feedback_status") not in {"draft", "pending"}:
+        raise AdapterError("invalid_state", "prepare a draft before selecting content")
+    result = pending.get("result")
+    prescription = result.get("prescription") if isinstance(result, dict) else None
+    if not isinstance(prescription, dict):
+        raise AdapterError("invalid_state", "pending plan has no prescription")
+    modality = selection.get("modality")
+    if modality != prescription.get("modality"):
+        raise AdapterError("invalid_input", f"modality must match prepared prescription: {prescription.get('modality')}")
+    target_rpe = selection.get("target_session_rpe")
+    if not isinstance(target_rpe, list) or len(target_rpe) != 2 or not all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in target_rpe) or not 0 <= target_rpe[0] <= target_rpe[1] <= 10:
+        raise AdapterError("invalid_input", "target_session_rpe must be an ordered [minimum, maximum] from 0 to 10")
+    reason = selection.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise AdapterError("invalid_input", "selection reason is required")
+    refs = [require_content_ref(selection.get("content_ref"))]
+    if selection.get("shorter_content_ref") is not None:
+        refs.append(require_content_ref(selection["shorter_content_ref"], "shorter_content_ref"))
+    items = invoke_catalog(skill_dir, "get", {"refs": refs})["items"]
+    for item in items:
+        if item.get("item_type") not in {"session", "lesson", "routine"}:
+            raise AdapterError("invalid_input", "series cannot be selected as an executable session")
+        duration = item.get("duration_minutes")
+        if not isinstance(duration, (int, float)) or duration <= 0:
+            raise AdapterError("invalid_input", "selected content must have a positive duration")
+        if duration > pending.get("today", {}).get("available_minutes", 0):
+            raise AdapterError("invalid_input", "selected content exceeds today's available time")
+    session = selection_view(items[0], modality, target_rpe)
+    shorter = selection_view(items[1], modality, target_rpe) if len(items) == 2 else None
+    if shorter and shorter["duration_minutes"] >= session["duration_minutes"]:
+        raise AdapterError("invalid_input", "shorter content must be strictly shorter")
+    revision = int(pending.get("revision", 0)) + 1
+    pending.setdefault("revisions", []).append({
+        "revision": revision, "content_ref": session["content_ref"],
+        "changed_at": datetime.now().astimezone().isoformat(timespec="seconds"), "reason": reason.strip(),
+    })
+    result["session"] = session
+    result["shorter_option"] = shorter
+    result["selection_reason"] = reason.strip()
+    result["revision"] = revision
+    result["feedback_request"] = {"required": True, "fields": ["completed", "actual_duration_minutes", "session_rpe", "difficult_movements", "pain_response"]}
+    pending["revision"] = revision
+    pending["feedback_status"] = "pending"
+    pending["result"] = result
+    atomic_write(pending_path, pending)
+    return {**result, "plan_id": pending["plan_id"]}
+
+
+def record_feedback(skill_dir: Path, data_dir: Path, feedback: Any) -> dict[str, Any]:
     if not isinstance(feedback, dict):
         raise AdapterError("invalid_input", "feedback must be a JSON object")
     pending_path = data_dir / "pending_plan.json"
@@ -197,14 +315,26 @@ def record_feedback(data_dir: Path, feedback: Any) -> dict[str, Any]:
     if pain not in {"none", "unchanged", "improved", "worsened", "new"}:
         raise AdapterError("invalid_input", "pain_response is invalid")
 
-    planned_minutes = float(planned["duration_minutes"])
+    planned_ref = planned.get("content_ref")
+    actual_ref = feedback.get("actual_content_ref") or planned_ref
+    actual_item = None
+    if actual_ref is not None:
+        actual_ref = require_content_ref(actual_ref, "actual_content_ref")
+        actual_item = invoke_catalog(skill_dir, "get", {"refs": [actual_ref]})["items"][0]
+    planned_minutes = float(actual_item.get("duration_minutes") if actual_item else planned["duration_minutes"])
     ratio = min(float(actual) / planned_minutes, 1.0)
     fitt = planned["fitt_vp"]
+    modality = feedback.get("actual_modality", fitt["type"])
+    if modality not in {"aerobic", "strength", "mobility", "recovery"}:
+        raise AdapterError("invalid_input", "actual_modality is invalid")
     record = {
         "plan_id": plan_id,
         "date": plan_id,
-        "course_id": planned["course_id"],
-        "modality": fitt["type"],
+        "course_id": actual_ref["item_id"] if actual_ref else planned["course_id"],
+        "title": actual_item.get("title") if actual_item else planned.get("title"),
+        "planned_content_ref": planned_ref,
+        "actual_content_ref": actual_ref,
+        "modality": modality,
         "duration_minutes": planned_minutes,
         "intensity": planned["intensity"],
         "completed_ratio": ratio,
@@ -213,6 +343,7 @@ def record_feedback(data_dir: Path, feedback: Any) -> dict[str, Any]:
         "muscle_groups": planned["muscle_groups"],
         "pain_response": pain,
         "difficult_movements": difficult,
+        "revision_count": int(pending.get("revision", 0)),
         "feedback_confirmed": True,
     }
     history_path = data_dir / "recent_sessions.json"
@@ -258,11 +389,11 @@ def self_test(skill_dir: Path) -> None:
         assert plan["session"]["course_id"] == "home-dumbbell-strength-25"
         assert read_json(data / "recent_sessions.json") == []
         feedback = {"plan_id": day.isoformat(), "completed": True, "actual_duration_minutes": 20, "session_rpe": 5, "difficult_movements": [], "pain_response": "none"}
-        assert record_feedback(data, feedback)["completed_ratio"] == 0.8
-        record_feedback(data, feedback)
+        assert record_feedback(skill_dir, data, feedback)["completed_ratio"] == 0.8
+        record_feedback(skill_dir, data, feedback)
         assert len(read_json(data / "recent_sessions.json")) == 1
         missed = {"plan_id": day.isoformat(), "completed": False, "actual_duration_minutes": 0, "session_rpe": 0, "difficult_movements": [], "pain_response": "none"}
-        assert record_feedback(data, missed)["completed_ratio"] == 0
+        assert record_feedback(skill_dir, data, missed)["completed_ratio"] == 0
         assert len(read_json(data / "recent_sessions.json")) == 1
 
         second_data = root / "second"
@@ -272,6 +403,44 @@ def self_test(skill_dir: Path) -> None:
         next_plan = arrange(skill_dir, second_data, today, date(2026, 7, 18))
         assert next_plan["previous_pending_unknown"] == "2026-07-17"
         assert read_json(second_data / "recent_sessions.json") == []
+
+        draft_data = root / "draft"
+        atomic_write(draft_data / "profile.json", read_json(data / "profile.json"))
+        atomic_write(draft_data / "recent_sessions.json", [])
+        draft = prepare_plan(skill_dir, draft_data, today, day)
+        assert draft["prescription"]["modality"] == "strength"
+        reference = invoke_catalog(skill_dir, "search", {
+            "sources": ["bilibili_cheese"], "item_types": ["reference"], "limit_per_source": 1,
+        })["results_by_source"]["bilibili_cheese"]["results"][0]
+        try:
+            select_content(skill_dir, draft_data, {
+                "content_ref": reference["ref"], "modality": "strength", "target_session_rpe": [3, 6],
+                "reason": "must not accept reference material as a workout",
+            })
+        except AdapterError as exc:
+            assert exc.code == "invalid_input"
+        else:
+            raise AssertionError("reference material must not be executable")
+        catalog = invoke_catalog(skill_dir, "search", {
+            "sources": ["local"], "source_filters": {"local": {"modality": ["strength"], "max_duration_minutes": 45}}, "limit_per_source": 2,
+        })
+        hits = catalog["results_by_source"]["local"]["results"]
+        selected = select_content(skill_dir, draft_data, {
+            "content_ref": hits[0]["ref"], "modality": "strength", "target_session_rpe": [3, 6], "reason": "matches prepared strength dose",
+        })
+        assert selected["revision"] == 1 and selected["session"]["content_ref"] == hits[0]["ref"]
+        revised = select_content(skill_dir, draft_data, {
+            "content_ref": hits[1]["ref"], "modality": "strength", "target_session_rpe": [3, 6], "reason": "user requested another course",
+        })
+        assert revised["revision"] == 2 and len(read_json(draft_data / "pending_plan.json")["revisions"]) == 2
+        confirmed = record_feedback(skill_dir, draft_data, {
+            "completed": True, "actual_content_ref": hits[0]["ref"],
+            "actual_duration_minutes": hits[0]["duration_minutes"], "session_rpe": 5,
+            "difficult_movements": [], "pain_response": "none",
+        })
+        recorded = read_json(draft_data / "recent_sessions.json")[0]
+        assert confirmed["completed_ratio"] == 1 and recorded["revision_count"] == 2
+        assert recorded["planned_content_ref"] == hits[1]["ref"] and recorded["actual_content_ref"] == hits[0]["ref"]
 
         broken = data / "profile.json"
         original = "{broken"
@@ -287,7 +456,7 @@ def self_test(skill_dir: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", nargs="?", choices=("check-in", "arrange", "feedback"), default="check-in")
+    parser.add_argument("command", nargs="?", choices=("check-in", "prepare", "select", "arrange", "feedback"), default="check-in")
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".hermes" / "data" / "justmove")
     parser.add_argument("--skill-dir", type=Path, default=default_skill_dir())
     parser.add_argument("--date", type=date.fromisoformat, default=date.today())
@@ -298,11 +467,17 @@ def main() -> int:
             self_test(args.skill_dir)
         elif args.command == "check-in":
             print(check_in(args.skill_dir, args.data_dir, args.date))
+        elif args.command == "prepare":
+            json.dump(prepare_plan(args.skill_dir, args.data_dir, json.load(sys.stdin), args.date), sys.stdout, ensure_ascii=False, indent=2)
+            sys.stdout.write("\n")
+        elif args.command == "select":
+            json.dump(select_content(args.skill_dir, args.data_dir, json.load(sys.stdin)), sys.stdout, ensure_ascii=False, indent=2)
+            sys.stdout.write("\n")
         elif args.command == "arrange":
             json.dump(arrange(args.skill_dir, args.data_dir, json.load(sys.stdin), args.date), sys.stdout, ensure_ascii=False, indent=2)
             sys.stdout.write("\n")
         else:
-            json.dump(record_feedback(args.data_dir, json.load(sys.stdin)), sys.stdout, ensure_ascii=False, indent=2)
+            json.dump(record_feedback(args.skill_dir, args.data_dir, json.load(sys.stdin)), sys.stdout, ensure_ascii=False, indent=2)
             sys.stdout.write("\n")
         return 0
     except (AdapterError, json.JSONDecodeError, OSError) as exc:

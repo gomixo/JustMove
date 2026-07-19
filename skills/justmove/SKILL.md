@@ -1,28 +1,38 @@
 ---
 name: justmove
-description: 基于用户档案、已确认训练历史和当天实际状态，生成安全、可解释且容易完成的训练、恢复或休息安排。用于用户询问今天练什么、是否该休息、如何缩短训练、出差或疲劳时怎样调整，也用于回复每日状态问询、记录训练完成情况、session RPE 与疼痛反馈；不用于医疗诊断、伤病康复或特殊人群运动处方。
+description: 基于用户档案、已确认训练历史、当天状态和多来源课程目录，生成安全、可解释且容易完成的训练、恢复或休息安排。用于查询 OPPO 或其他课程库、安排或调整当天课程、处理计划外实际训练、记录完成情况、session RPE 与疼痛反馈；不用于医疗诊断、伤病康复或特殊人群运动处方。
 ---
 
 # JustMove
 
-把科学训练原则转成今天能执行的一次行动。保持核心编排器无状态；仅在 Hermes adapter 中管理私人档案、pending 计划和已确认历史。
+把科学训练原则转成今天能执行的一次行动。原始课程快照只读；核心剂量逻辑无状态；仅在 Hermes adapter 中管理私人档案、pending 计划、修订和已确认历史。
 
 ## 处理每日状态
 
 1. 阅读 [references/profile-schema.md](references/profile-schema.md)。收集当天 readiness、酸痛、疼痛和警示症状；不得猜测这些字段。
-2. 将当天状态 JSON 通过 stdin 传给 `python scripts/hermes_adapter.py arrange`。时间、地点和器械可以使用档案默认值。
-3. 若 `decision` 为 `defer`，原样说明原因，不得补充训练课程。
-4. 否则呈现决定、原因、FITT-VP 剂量、课程内容和严格更短的方案。此时只保存 pending，不视为已完成。
+2. 将当天状态 JSON 通过 stdin 传给 `python scripts/hermes_adapter.py prepare`。时间、地点和器械可以使用档案默认值。
+3. 若 `decision` 为 `defer` 或 `rest`，原样说明原因，不得补充训练课程。
+4. 调用 `python scripts/course_catalog.py search` 获取少量候选；用户指定腹肌课程时检索 `bilibili_cheese`，一般请求仍以 OPPO 优先、本地课程兜底。不要直接读取完整快照。
+5. 对最终 1–3 个候选调用 `course_catalog.py get`。OPPO 检查适用人群、禁忌、器械和身体反应；B 站课程若为 `title_only`，不得把标题标签解释成动作、力量/有氧占比、每课器械或风险信息。缺少这些信息会影响安全选择时换候选或询问用户，不得猜测。
+6. 将选定引用、处方要求和理由通过 stdin 传给 `python scripts/hermes_adapter.py select`。只有 `session | lesson | routine` 可执行；`series` 必须先调用 `children` 选择具体课节，`reference` 只能阅读。
+7. 呈现决定、原因、剂量、课程和严格更短的方案。此时只保存 pending，不视为已完成。
+
+目录命令、请求和响应契约见 [references/catalog-schema.md](references/catalog-schema.md)。
+
+## 调整当天方案
+
+重新搜索、检查详情并再次调用 `select`。adapter 自动增加 `revision` 并保留课程引用、时间和简短变更原因；不要直接编辑 pending 文件。
 
 ## 记录训练反馈
 
 1. 收集是否完成、实际时长、session RPE、困难动作和疼痛变化。
-2. 将反馈 JSON 通过 stdin 传给 `python scripts/hermes_adapter.py feedback`。
-3. 只有 adapter 返回 `recorded` 后，才把该计划视为训练历史。未回复只表示未知，不得写入 `completed_ratio: 0`。
+2. 若实际练了另一门课，先通过目录搜索解析并确认唯一引用，在反馈中传 `actual_content_ref`；多个同名结果必须询问用户。
+3. 将反馈 JSON 通过 stdin 传给 `python scripts/hermes_adapter.py feedback`。
+4. 只有 adapter 返回 `recorded` 后，才把该计划视为训练历史。未回复只表示未知，不得写入 `completed_ratio: 0`。
 
 ## 直接调用
 
-不使用 Hermes 状态层时，将完整契约 JSON 传给 `python scripts/arrange_workout.py`。调用方只传入用户已确认的训练历史。
+不使用 Hermes 状态层时，将完整契约 JSON 传给 `python scripts/arrange_workout.py --prepare` 获取剂量处方。旧的无参数调用仍使用本地课程库直接编排，作为兼容和兜底路径。
 
 ## Hermes Cron
 
@@ -35,5 +45,5 @@ description: 基于用户档案、已确认训练历史和当天实际状态，�
 - 强调少量完成优于完全放弃，不把周指南变成当天补量任务。
 - 使用 session RPE 和 talk test；力量训练不鼓励力竭。
 - 将普通酸痛与疼痛分开，不提供诊断。
-- 解释科学依据时阅读 [references/evidence-model.md](references/evidence-model.md)；审核课程时读取 [references/sample-courses.json](references/sample-courses.json)。
+- 解释科学依据时阅读 [references/evidence-model.md](references/evidence-model.md)；课程只通过目录脚本检索，禁止把完整课程快照加载进上下文。
 - 仅服务 18–64 岁、以通用体能和基础力量为目标的健康成人。筛查未通过、警示症状或异常疼痛必须 `defer`。

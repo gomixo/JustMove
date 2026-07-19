@@ -14,16 +14,16 @@ JustMove 是一个可接入个人 Agent 的健身编排 Skill。它不试图再�
 
 ## 实现方式
 
-JustMove 用 FITT-VP 管理周训练方向，以 WHO、ACSM 和 PAR-Q+ 作为活动量、力量训练与安全筛查的依据，再从静态课程库中匹配当天可执行的内容。Hermes adapter 将生成结果先保存为 pending，只有用户确认后才把完成度、session RPE 和疼痛变化写入历史。项目按 `Skill → 反馈闭环 → 静态课程库 → MCP/API → 设备` 的顺序演进。
+JustMove 用 FITT-VP 管理周训练方向，以 WHO、ACSM 和 PAR-Q+ 作为活动量、力量训练与安全筛查的依据，再通过统一课程目录从 OPPO 和项目内置课程中匹配当天可执行的内容。各来源保留自己的原始结构，通过轻量适配器接入同一套查询命令。Hermes adapter 将方案先保存为 pending，只有用户确认后才把实际课程、完成度、session RPE 和疼痛变化写入历史。
 
 ## 项目边界
 
-V0 只面向 18–64 岁、已通过活动准备筛查的健康成人，目标是通用体能、基础力量和持续完成率。它不提供医疗诊断、伤病康复或特殊人群运动处方，也暂不接入 OPPO、Keep、健康设备或实时课程 API。`demo/` 仅展示交互，所有编排规则以 Skill 为准。
+V0 只面向 18–64 岁、已通过活动准备筛查的健康成人，目标是通用体能、基础力量和持续完成率。它不提供医疗诊断、伤病康复或特殊人群运动处方；当前接入的是只读 OPPO 课程快照和项目内置课程，尚未接入健康设备或实时课程 API。`demo/` 仅展示交互，所有编排规则以 Skill 为准。
 
 ## 当前结构
 
-- `skills/justmove/`：核心 Skill、确定性编排器、Hermes adapter、课程库和数据契约。
+- `skills/justmove/`：核心 Skill、确定性剂量编排器、统一课程目录、来源适配器、Hermes adapter 和数据契约。
 - `demo/`：冻结的界面演示，内部计划数据只是 mock。
 - `docs/`：项目设计与研究笔记的本地 junction。
 
-运行 `python skills/justmove/scripts/arrange_workout.py --self-test` 和 `python skills/justmove/scripts/hermes_adapter.py --self-test` 可验证核心场景与反馈闭环。详细依据见[证据模型](skills/justmove/references/evidence-model.md)，输入输出见[数据契约](skills/justmove/references/profile-schema.md)。
+运行 `python skills/justmove/scripts/course_catalog.py --self-test`、`python skills/justmove/scripts/arrange_workout.py --self-test` 和 `python skills/justmove/scripts/hermes_adapter.py --self-test` 可验证目录、核心场景与反馈闭环。详细依据见[证据模型](skills/justmove/references/evidence-model.md)，输入输出见[数据契约](skills/justmove/references/profile-schema.md)，目录接口见[课程目录契约](skills/justmove/references/catalog-schema.md)。
