@@ -80,6 +80,8 @@ Agent 通过课程目录检查候选后调用 `select`：
 
 `actual_content_ref` 省略或为 null 时使用计划课程；练了其他课程时必须传已通过目录确认的引用。adapter 按实际课程时长计算 `completed_ratio`，以 `plan_id` 覆盖重复反馈。只有明确反馈才写 `recent_sessions.json`；未回复的 pending 不进入滚动七天账本。
 
+同一天多项训练用 `activities` 逐项记录：课程项传 `kind: "course"`、`content_ref`、`modality`、`actual_duration_minutes`，额外动作传 `kind: "exercise"`、`name`、`modality`，并可带 `reps`、`load_kg` 或 `duration_minutes`。当目录中的 OPPO 课程 modality 为 `unknown` 时，反馈中的明确 modality 会标记为 `modality_source: "user_reported"`；该兼容仅用于记录已发生的训练，不用于选课。
+
 ## 核心编排输出
 
 - `decision`: `train | recovery | rest | defer`
