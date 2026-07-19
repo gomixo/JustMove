@@ -109,13 +109,16 @@ def validate(payload: Any) -> dict[str, Any]:
     pain = today.get("pain", {})
     if not isinstance(soreness, dict) or not isinstance(pain, dict):
         raise InputError("today", "soreness and pain must be objects")
-    require_enum(soreness.get("level", "none"), "today.soreness.level", {"none", "mild", "moderate", "high"})
-    require_string_list(soreness.get("areas", []), "today.soreness.areas")
-    require_enum(pain.get("status", "none"), "today.pain.status", {"none", "stable_mild", "new", "sharp", "worsening", "function_limiting"})
-    pain_areas = require_string_list(pain.get("areas", []), "today.pain.areas")
+    for field, value in (("today.soreness.level", soreness.get("level")), ("today.soreness.areas", soreness.get("areas")), ("today.pain.status", pain.get("status")), ("today.pain.areas", pain.get("areas")), ("today.warning_symptoms", today.get("warning_symptoms"))):
+        if value is None:
+            raise InputError(field, "is required; status is never inferred")
+    require_enum(soreness["level"], "today.soreness.level", {"none", "mild", "moderate", "high"})
+    require_string_list(soreness["areas"], "today.soreness.areas")
+    require_enum(pain["status"], "today.pain.status", {"none", "stable_mild", "new", "sharp", "worsening", "function_limiting"})
+    pain_areas = require_string_list(pain["areas"], "today.pain.areas")
     for index, area in enumerate(pain_areas):
         require_enum(area, f"today.pain.areas[{index}]", set(PAIN_AREA_LIMITATION))
-    require_string_list(today.get("warning_symptoms", []), "today.warning_symptoms")
+    require_string_list(today["warning_symptoms"], "today.warning_symptoms")
 
     seen_plan_ids: set[str] = set()
     for index, session in enumerate(sessions):
@@ -163,7 +166,8 @@ def rolling_week(payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str
     strength_dates: set[str] = set()
     for session in sessions:
         ratio = float(session.get("completed_ratio", 0))
-        actual = float(session.get("duration_minutes", 0)) * ratio
+        activities = session.get("activities") or [session]
+        actual = sum(float(item.get("actual_duration_minutes", item.get("duration_minutes", 0))) for item in activities if isinstance(item, dict))
         if session["modality"] == "aerobic":
             intensity = session.get("intensity", "moderate")
             aerobic_minutes += actual * (2 if intensity == "vigorous" else 1 if intensity == "moderate" else 0)
@@ -243,7 +247,7 @@ def choose_modality(payload: dict[str, Any], context: dict[str, Any], sessions: 
     today = payload["today"]
     reasons: list[str] = []
     heuristics: list[dict[str, str]] = []
-    if today["readiness"] in {"very_low", "low"} or today["soreness"]["level"] in {"moderate", "high"}:
+    if today["readiness"] in {"very_low", "low"} or today["soreness"]["level"] == "high":
         reasons.append("今天的精力或肌肉酸痛更适合恢复性活动。")
         return "recovery", reasons, heuristics
     if context["primary_gap"] == "none":
@@ -252,14 +256,9 @@ def choose_modality(payload: dict[str, Any], context: dict[str, Any], sessions: 
 
     modality = context["primary_gap"]
     yesterday = payload["_as_of"] - timedelta(days=1)
-    if modality == "strength" and any(s["modality"] == "strength" and parse_day(s["date"], "date") == yesterday for s in sessions):
+    if modality == "strength" and any(s["modality"] == "strength" and parse_day(s["date"], "date") == yesterday and not s.get("muscle_groups") for s in sessions):
         modality = "aerobic" if context["gaps"]["aerobic_minutes"] else "recovery"
-        heuristics.append({"id": "AVOID_CONSECUTIVE_STRENGTH", "effect": "avoids repeating strength on consecutive days", "calibration": "conservative_strategy"})
-    elif modality == "strength" and today["soreness"]["level"] == "mild":
-        sore = set(today["soreness"].get("areas", []))
-        if sore & {"legs", "push", "pull", "core", "full_body"}:
-            modality = "aerobic" if context["gaps"]["aerobic_minutes"] else "recovery"
-            heuristics.append({"id": "SORENESS_AREA_SWAP", "effect": "avoids loading sore muscle groups", "calibration": "conservative_strategy"})
+        heuristics.append({"id": "AVOID_UNKNOWN_CONSECUTIVE_STRENGTH", "effect": "keeps the legacy conservative rule when muscle groups are unavailable", "calibration": "conservative_strategy"})
     reasons.append("优先处理滚动七天中最重要且今天可执行的训练缺口。")
     return modality, reasons, heuristics
 
@@ -279,10 +278,20 @@ def compatible(course: dict[str, Any], payload: dict[str, Any], modality: str, l
         return False
     if light_only and course["intensity"] not in {"recovery", "light"}:
         return False
+    excluded = set(today["soreness"]["areas"]) if today["soreness"]["level"] in {"mild", "moderate"} else set()
+    if excluded and (excluded & set(course.get("muscle_groups", [])) or "full_body" in course.get("muscle_groups", [])):
+        return False
     limitations = set(profile.get("limitations", []))
     limitations.update(PAIN_AREA_LIMITATION[area] for area in today.get("pain", {}).get("areas", []))
     blocked_risks = set().union(*(LIMITATION_RISKS[item] for item in limitations)) if limitations else set()
-    return not (blocked_risks & set(course.get("risk_tags", [])))
+    if blocked_risks & set(course.get("risk_tags", [])):
+        return False
+    yesterday = payload["_as_of"] - timedelta(days=1)
+    for session in payload["recent_sessions"]:
+        if session.get("modality") == "strength" and parse_day(session.get("date"), "date") == yesterday and session.get("muscle_groups"):
+            if set(session["muscle_groups"]) & set(course.get("muscle_groups", [])):
+                return False
+    return True
 
 
 def select_course(courses: list[dict[str, Any]], payload: dict[str, Any], modality: str, adjustment: str, sessions: list[dict[str, Any]], light_only: bool) -> dict[str, Any] | None:
@@ -348,6 +357,8 @@ def prepare(raw: dict[str, Any]) -> dict[str, Any]:
     else:
         modality, reasons, modality_heuristics = choose_modality(payload, context, sessions)
     adjustment, feedback_heuristics = feedback_state(sessions)
+    if today["soreness"]["level"] == "moderate":
+        adjustment = "down"
     if modality == "recovery":
         adjustment = "hold"
     light_only = unknown_screening or today["readiness"] in {"very_low", "low"}
@@ -367,6 +378,8 @@ def prepare(raw: dict[str, Any]) -> dict[str, Any]:
             "experience": profile["experience"],
             "limitations": profile.get("limitations", []),
             "pain_areas": today["pain"].get("areas", []),
+            "excluded_muscle_groups": today["soreness"]["areas"] if today["soreness"]["level"] in {"mild", "moderate"} else [],
+            "target_rpe_max": 5 if today["soreness"]["level"] == "moderate" else 7,
         },
         "reasons": reasons,
         "evidence": ["WHO_2020_ADULT_ACTIVITY", "ACSM_FITTVP"] + (["PARQ_PLUS_2025"] if unknown_screening else []),
@@ -405,6 +418,8 @@ def arrange(raw: dict[str, Any]) -> dict[str, Any]:
         modality, reasons, modality_heuristics = choose_modality(payload, context, sessions)
 
     adjustment, feedback_heuristics = feedback_state(sessions)
+    if today["soreness"]["level"] == "moderate":
+        adjustment = "down"
     if modality == "recovery":
         adjustment = "hold"
     light_only = unknown_screening or today["readiness"] in {"very_low", "low"}
@@ -499,8 +514,16 @@ def self_test() -> None:
     assert result["session"]["equipment"] == []
 
     p = sample_payload(); p["today"]["soreness"] = {"level": "moderate", "areas": ["legs"]}
-    result = arrange(p); checked.append(result)
-    assert result["decision"] == "recovery"
+    result = prepare(p)
+    assert result["decision"] == "train" and result["prescription"]["adjustment"] == "down" and result["prescription"]["excluded_muscle_groups"] == ["legs"]
+
+    p = sample_payload(); p["today"]["soreness"] = {"areas": ["legs"]}
+    try:
+        prepare(p)
+    except InputError as exc:
+        assert exc.field == "today.soreness.level"
+    else:
+        raise AssertionError("missing status must not be inferred")
 
     p = sample_payload(); p["today"]["pain"] = {"status": "sharp", "areas": ["knee"]}
     result = arrange(p); checked.append(result)
